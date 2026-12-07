@@ -1,0 +1,19 @@
+# Managed by Ansible - do not edit by hand
+# Host: {{ inventory_hostname }}
+[Interface]
+Address = {{ wg_address }}
+PrivateKey = {{ wg_private_key }}
+ListenPort = {{ wg_listen_port }}
+{% for peer in wg_peers %}
+
+[Peer]
+# {{ peer.name }}
+PublicKey = {{ peer.public_key }}
+AllowedIPs = {{ peer.allowed_ips }}
+{% if peer.endpoint is defined and peer.endpoint %}
+Endpoint = {{ peer.endpoint }}
+{% endif %}
+{% if peer.persistent_keepalive is defined %}
+PersistentKeepalive = {{ peer.persistent_keepalive }}
+{% endif %}
+{% endfor %}
