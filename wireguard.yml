@@ -7,14 +7,31 @@
 #   wg_allow_override=true       allow changing Address/ListenPort/PrivateKey
 #   wg_allow_peer_removal=true   allow removing a peer that's currently live
 #
+# Service control vars (override with -e; defaults keep the service up):
+#   wg_service_state=started|stopped|restarted|reloaded   (default: started)
+#   wg_service_enabled=true|false                          (default: true)
+#
+# Tags (use --tags to run only part of the play):
+#   preflight   safety checks only (read-only, no changes)
+#   config      install package + render config + reload
+#   service     enable/disable + start/stop/restart the systemd unit only
+#   verify      post-reload confirmation (skipped automatically in --check)
+#   status      read-only `wg show` report, no changes at all
+#
 # Usage:
 #   ansible-playbook -i inventory/hosts.yml wireguard.yml --check --diff
 #   ansible-playbook -i inventory/hosts.yml wireguard.yml
 #   ansible-playbook -i inventory/hosts.yml wireguard.yml --limit f2 -e wg_allow_peer_removal=true
+#   ansible-playbook -i inventory/hosts.yml wireguard.yml --tags service -e wg_service_state=stopped
+#   ansible-playbook -i inventory/hosts.yml wireguard.yml --tags status
 
 - name: Manage WireGuard VPN on firewalls
   hosts: firewall
   become: true
+
+  vars:
+    wg_service_state: started
+    wg_service_enabled: true
 
   handlers:
     - name: restart wireguard
@@ -22,6 +39,7 @@
         name: "wg-quick@{{ wg_interface }}"
         state: restarted
       when: wg_reload_method == "restart"
+      tags: [config]
 
     - name: sync wireguard config
       ansible.builtin.shell: >
@@ -31,6 +49,7 @@
         executable: /bin/bash
       when: wg_reload_method == "sync"
       changed_when: true
+      tags: [config]
 
   tasks:
     # ---------- Preflight: compare live state to vars before changing anything ----------
@@ -39,12 +58,14 @@
       ansible.builtin.stat:
         path: "{{ wg_conf_dir }}/{{ wg_interface }}.conf"
       register: wg_existing_conf
+      tags: [preflight, config]
 
     - name: Check if wg interface is currently up
       ansible.builtin.command: "wg show {{ wg_interface }}"
       register: wg_show_result
       changed_when: false
       failed_when: false
+      tags: [preflight, config]
 
     - name: Slurp existing config file (if present) for comparison
       ansible.builtin.slurp:
@@ -52,6 +73,7 @@
       register: wg_existing_conf_raw
       when: wg_existing_conf.stat.exists
       no_log: true   # contains the private key
+      tags: [preflight, config]
 
     - name: Parse live config values
       ansible.builtin.set_fact:
@@ -61,6 +83,7 @@
         wg_live_peer_pubkeys: "{{ (wg_existing_conf_raw.content | b64decode) | regex_findall('PublicKey\\s*=\\s*(.+)') | map('trim') | list }}"
       when: wg_existing_conf.stat.exists
       no_log: true
+      tags: [preflight, config]
 
     - name: Default live values when no existing config
       ansible.builtin.set_fact:
@@ -69,6 +92,7 @@
         wg_live_privkey: "{{ wg_live_privkey | default('') }}"
         wg_live_peer_pubkeys: "{{ wg_live_peer_pubkeys | default([]) }}"
         wg_expected_peer_pubkeys: "{{ wg_peers | map(attribute='public_key') | list }}"
+      tags: [preflight, config, service]
 
     - name: FAIL if Address/ListenPort/PrivateKey would change, unless explicitly allowed
       ansible.builtin.assert:
@@ -84,10 +108,12 @@
           is intended.
         success_msg: "Interface identity matches (or no existing config)."
       when: not (wg_allow_override | default(false))
+      tags: [preflight, config]
 
     - name: Compute peer differences (live vs. expected)
       ansible.builtin.set_fact:
         wg_peers_missing_from_vars: "{{ wg_live_peer_pubkeys | difference(wg_expected_peer_pubkeys) }}"
+      tags: [preflight, config]
 
     - name: FAIL if any peer would be silently removed, unless explicitly allowed
       ansible.builtin.assert:
@@ -100,6 +126,7 @@
           if this is intentional.
         success_msg: "No peers would be unexpectedly removed."
       when: not (wg_allow_peer_removal | default(false))
+      tags: [preflight, config]
 
     - name: Decide reload method (restart vs. hot sync)
       ansible.builtin.set_fact:
@@ -113,14 +140,16 @@
               or wg_live_privkey != wg_private_key
             ) else 'sync'
           }}
+      tags: [preflight, config]
 
-    # ---------- Deploy ----------
+    # ---------- Deploy (config only — skipped when running with --tags service/status) ----------
 
     - name: Install WireGuard package
       ansible.builtin.apt:
         name: wireguard
         state: present
         update_cache: true
+      tags: [config]
 
     - name: Ensure /etc/wireguard directory exists with correct permissions
       ansible.builtin.file:
@@ -129,6 +158,7 @@
         owner: root
         group: root
         mode: "0700"
+      tags: [config]
 
     - name: Deploy WireGuard interface config
       ansible.builtin.template:
@@ -140,30 +170,41 @@
       notify:
         - restart wireguard
         - sync wireguard config
+      tags: [config]
 
-    - name: Ensure wg-quick@{{ wg_interface }} is enabled/running
+    # ---------- Service control — runs on a normal pass, or standalone with --tags service ----------
+
+    - name: Ensure wg-quick@{{ wg_interface }} is in the requested state
       ansible.builtin.systemd:
         name: "wg-quick@{{ wg_interface }}"
-        enabled: true
-        state: started
+        enabled: "{{ wg_service_enabled }}"
+        state: "{{ wg_service_state }}"
+      tags: [config, service]
 
     - name: Flush handlers now so verification runs against post-reload state
       ansible.builtin.meta: flush_handlers
+      tags: [config]
 
-    # ---------- Verify ----------
+    # ---------- Verify (real runs only — meaningless and skipped under --check) ----------
 
     - name: Give the interface a moment to settle
       ansible.builtin.pause:
-        seconds: 2
+        seconds: 5
+      when: not ansible_check_mode
+      tags: [verify]
 
     - name: Query live WireGuard state after reload
       ansible.builtin.command: "wg show {{ wg_interface }} dump"
       register: wg_post_reload_dump
       changed_when: false
+      when: not ansible_check_mode
+      tags: [verify]
 
     - name: Compute expected vs. actual peer sets post-reload
       ansible.builtin.set_fact:
         wg_post_reload_peer_pubkeys: "{{ wg_post_reload_dump.stdout_lines[1:] | map('split', '\t') | map('first') | list }}"
+      when: not ansible_check_mode
+      tags: [verify]
 
     - name: FAIL if live peer set doesn't match intended peer set
       ansible.builtin.assert:
@@ -177,3 +218,19 @@
           Unexpected:
           {{ wg_post_reload_peer_pubkeys | difference(wg_expected_peer_pubkeys) }}.
         success_msg: "Live WireGuard peer set matches intended configuration."
+      when: not ansible_check_mode
+      tags: [verify]
+
+    # ---------- Status — pure read-only report, usable on its own with --tags status ----------
+
+    - name: Report current WireGuard status (read-only)
+      ansible.builtin.command: "wg show {{ wg_interface }}"
+      register: wg_status_check
+      changed_when: false
+      failed_when: false
+      tags: [status]
+
+    - name: Display status
+      ansible.builtin.debug:
+        msg: "{{ wg_status_check.stdout_lines if wg_status_check.rc == 0 else 'wg' ~ wg_interface ~ ' is down or not configured' }}"
+      tags: [status]
